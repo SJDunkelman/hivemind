@@ -1,0 +1,23 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.project
+.settings/
+.classpath
+
+# Build
+dist/
+
+# Local state
+.state-test*
+.local/
+
+# Hivemind
+.hivemind/

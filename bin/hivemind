@@ -1,0 +1,2059 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_NAME="hivemind"
+APP_VERSION="0.1.0"
+DEFAULT_PANES=2
+MAX_PANES=24
+FALLBACK_DEFAULT_AGENT="claude"
+DEFAULT_REFRESH_MINUTES=2
+
+STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/hivemind"
+LAYOUT_ROOT="${STATE_ROOT}/layouts"
+CONFIG_ROOT="${STATE_ROOT}/config"
+HELPER_ROOT="${STATE_ROOT}/helpers"
+ZELLIJ_OPTIONS_HELP_CACHE=""
+LAYOUT_NEXT_AGENT_IDX=1
+LAYOUT_AGENT_COMMAND=""
+LAYOUT_REPO_CWD=""
+PANES_DB_FILE="panes.tsv"
+TREE_DIR_REL=".hivemind/trees"
+BRANCH_PREFIX="hivemind/agent-"
+
+die() {
+  echo "${APP_NAME}: $*" >&2
+  exit 1
+}
+
+require_command() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    die "missing required command: $1"
+  fi
+}
+
+command_exists() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+repo_root() {
+  if git rev-parse --show-toplevel >/dev/null 2>&1; then
+    git rev-parse --show-toplevel
+  else
+    pwd
+  fi
+}
+
+self_path() {
+  local src dir
+  src="${BASH_SOURCE[0]}"
+  dir="$(cd "$(dirname "$src")" && pwd -P)"
+  printf "%s/%s\n" "$dir" "$(basename "$src")"
+}
+
+global_config_file() {
+  printf "%s/.hivemind/config.toml\n" "$HOME"
+}
+
+project_state_dir() {
+  printf "%s/.hivemind\n" "$(repo_root)"
+}
+
+project_session_file() {
+  printf "%s/session.json\n" "$(project_state_dir)"
+}
+
+project_panes_file() {
+  printf "%s/%s\n" "$(project_state_dir)" "$PANES_DB_FILE"
+}
+
+project_tree_root() {
+  printf "%s/%s\n" "$(repo_root)" "$TREE_DIR_REL"
+}
+
+is_git_repo() {
+  git -C "$(repo_root)" rev-parse --show-toplevel >/dev/null 2>&1
+}
+
+detect_base_branch() {
+  local repo
+  repo="$(repo_root)"
+  if ! is_git_repo; then
+    echo ""
+    return 0
+  fi
+  if git -C "$repo" show-ref --verify --quiet refs/heads/main; then
+    echo "main"
+    return 0
+  fi
+  if git -C "$repo" show-ref --verify --quiet refs/heads/master; then
+    echo "master"
+    return 0
+  fi
+  git -C "$repo" branch --show-current
+}
+
+agent_branch_name() {
+  local pane_number="$1"
+  printf "%s%d\n" "$BRANCH_PREFIX" "$pane_number"
+}
+
+agent_worktree_path() {
+  local pane_number="$1"
+  printf "%s/agent-%d\n" "$(project_tree_root)" "$pane_number"
+}
+
+session_name_from_repo() {
+  local root base safe
+  root="$(repo_root)"
+  base="$(basename "$root")"
+  safe="$(printf "%s" "$base" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9._-' '-')"
+  safe="$(printf "%s" "$safe" | sed -E 's/^-+//; s/-+$//')"
+  if [[ -z "$safe" ]]; then
+    safe="session"
+  fi
+  printf "hivemind-%s\n" "$safe"
+}
+
+validate_pane_count() {
+  local count="$1"
+  if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+    die "pane count must be a number between 1 and ${MAX_PANES}"
+  fi
+  if (( count < 1 || count > MAX_PANES )); then
+    die "pane count must be between 1 and ${MAX_PANES}"
+  fi
+}
+
+read_default_agent_from_config() {
+  local config_file
+  config_file="$(global_config_file)"
+  [[ -f "$config_file" ]] || return 1
+
+  sed -nE 's/^[[:space:]]*default_agent[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*$/\1/p' "$config_file" | head -n1
+}
+
+read_refresh_from_config() {
+  local config_file
+  config_file="$(global_config_file)"
+  [[ -f "$config_file" ]] || return 1
+
+  sed -nE 's/^[[:space:]]*refresh_minutes[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/\1/p' "$config_file" | head -n1
+}
+
+write_toml_string_key() {
+  local key="$1"
+  local value="$2"
+  local config_file config_dir
+  config_file="$(global_config_file)"
+  config_dir="$(dirname "$config_file")"
+  mkdir -p "$config_dir"
+
+  if [[ -f "$config_file" ]]; then
+    if grep -Eq "^[[:space:]]*${key}[[:space:]]*=" "$config_file"; then
+      sed -E "s|^[[:space:]]*${key}[[:space:]]*=.*|${key} = \"${value}\"|" "$config_file" >"${config_file}.tmp"
+      mv "${config_file}.tmp" "$config_file"
+      return 0
+    fi
+  fi
+
+  {
+    if [[ -f "$config_file" ]]; then
+      cat "$config_file"
+      echo
+    fi
+    echo "${key} = \"${value}\""
+  } >"${config_file}.tmp"
+  mv "${config_file}.tmp" "$config_file"
+}
+
+write_toml_int_key() {
+  local key="$1"
+  local value="$2"
+  local config_file config_dir
+  config_file="$(global_config_file)"
+  config_dir="$(dirname "$config_file")"
+  mkdir -p "$config_dir"
+
+  if [[ -f "$config_file" ]]; then
+    if grep -Eq "^[[:space:]]*${key}[[:space:]]*=" "$config_file"; then
+      sed -E "s|^[[:space:]]*${key}[[:space:]]*=.*|${key} = ${value}|" "$config_file" >"${config_file}.tmp"
+      mv "${config_file}.tmp" "$config_file"
+      return 0
+    fi
+  fi
+
+  {
+    if [[ -f "$config_file" ]]; then
+      cat "$config_file"
+      echo
+    fi
+    echo "${key} = ${value}"
+  } >"${config_file}.tmp"
+  mv "${config_file}.tmp" "$config_file"
+}
+
+write_default_agent_to_config() {
+  write_toml_string_key "default_agent" "$1"
+}
+
+write_refresh_to_config() {
+  write_toml_int_key "refresh_minutes" "$1"
+}
+
+resolve_default_agent() {
+  local configured
+
+  if [[ -n "${HIVEMIND_DEFAULT_AGENT:-}" ]]; then
+    printf "%s\n" "${HIVEMIND_DEFAULT_AGENT}"
+    return 0
+  fi
+
+  configured="$(read_default_agent_from_config || true)"
+  if [[ -n "$configured" ]]; then
+    printf "%s\n" "$configured"
+    return 0
+  fi
+
+  if command_exists "$FALLBACK_DEFAULT_AGENT"; then
+    printf "%s\n" "$FALLBACK_DEFAULT_AGENT"
+    return 0
+  fi
+
+  if command_exists codex; then
+    printf "codex\n"
+    return 0
+  fi
+
+  printf "%s\n" "$FALLBACK_DEFAULT_AGENT"
+}
+
+kdl_escape() {
+  local raw="$1"
+  raw="${raw//\\/\\\\}"
+  raw="${raw//\"/\\\"}"
+  printf "%s" "$raw"
+}
+
+agent_leaf() {
+  local indent="$1"
+  local idx pane_name pane_command pane_cwd
+  local name_escaped cmd_escaped cwd_escaped
+  idx="$LAYOUT_NEXT_AGENT_IDX"
+  LAYOUT_NEXT_AGENT_IDX=$((LAYOUT_NEXT_AGENT_IDX + 1))
+  pane_name="$(pane_field "$idx" 3 || true)"
+  pane_command="$(pane_field "$idx" 4 || true)"
+  pane_cwd="$(pane_field "$idx" 5 || true)"
+  if [[ -z "$pane_name" ]]; then
+    pane_name="agent-${idx}"
+  fi
+  if [[ -z "$pane_command" ]]; then
+    pane_command="$LAYOUT_AGENT_COMMAND"
+  fi
+  if [[ -z "$pane_cwd" ]]; then
+    pane_cwd="$LAYOUT_REPO_CWD"
+  fi
+
+  name_escaped="$(kdl_escape "$pane_name")"
+  cmd_escaped="$(kdl_escape "$pane_command")"
+  cwd_escaped="$(kdl_escape "$pane_cwd")"
+  printf '%spane name="%s" command="%s" cwd="%s"\n' "$indent" "$name_escaped" "$cmd_escaped" "$cwd_escaped"
+}
+
+pane_grid_block() {
+  local count="$1"
+  local indent="$2"
+
+  case "$count" in
+    1)
+      agent_leaf "$indent"
+      ;;
+    2)
+      echo "${indent}pane split_direction=\"vertical\" {"
+      agent_leaf "${indent}  "
+      agent_leaf "${indent}  "
+      echo "${indent}}"
+      ;;
+    3)
+      echo "${indent}pane split_direction=\"horizontal\" {"
+      agent_leaf "${indent}  "
+      echo "${indent}  pane split_direction=\"vertical\" {"
+      agent_leaf "${indent}    "
+      agent_leaf "${indent}    "
+      echo "${indent}  }"
+      echo "${indent}}"
+      ;;
+    4)
+      echo "${indent}pane split_direction=\"horizontal\" {"
+      echo "${indent}  pane split_direction=\"vertical\" {"
+      agent_leaf "${indent}    "
+      agent_leaf "${indent}    "
+      echo "${indent}  }"
+      echo "${indent}  pane split_direction=\"vertical\" {"
+      agent_leaf "${indent}    "
+      agent_leaf "${indent}    "
+      echo "${indent}  }"
+      echo "${indent}}"
+      ;;
+    *)
+      die "unsupported pane count: $count"
+      ;;
+  esac
+}
+
+layout_for_count() {
+  local total_count="$1"
+  local remaining tab_idx tab_count start end
+
+  LAYOUT_NEXT_AGENT_IDX=1
+
+  if (( total_count <= 4 )); then
+    echo "layout {"
+    pane_grid_block "$total_count" "  "
+    echo "}"
+    return 0
+  fi
+
+  remaining="$total_count"
+  tab_idx=1
+
+  echo "layout {"
+  while (( remaining > 0 )); do
+    if (( remaining >= 4 )); then
+      tab_count=4
+    else
+      tab_count="$remaining"
+    fi
+    start=$(( (tab_idx - 1) * 4 + 1 ))
+    end=$(( start + tab_count - 1 ))
+
+    printf '  tab name="Panes %d-%d" {\n' "$start" "$end"
+    pane_grid_block "$tab_count" "    "
+    echo "  }"
+
+    remaining=$((remaining - tab_count))
+    tab_idx=$((tab_idx + 1))
+  done
+  echo "}"
+}
+
+write_project_state() {
+  local session_name="$1"
+  local pane_count="$2"
+  local default_agent="$3"
+  local base_branch="$4"
+  local refresh_minutes="$5"
+  local repo session_file state_dir now_utc
+  repo="$(repo_root)"
+  state_dir="$(project_state_dir)"
+  session_file="$(project_session_file)"
+  now_utc="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+  mkdir -p "$state_dir"
+  cat >"$session_file" <<EOF
+{
+  "app": "${APP_NAME}",
+  "version": "${APP_VERSION}",
+  "session_name": "${session_name}",
+  "repo_root": "${repo}",
+  "default_agent": "${default_agent}",
+  "base_branch": "${base_branch}",
+  "refresh_minutes": ${refresh_minutes},
+  "pane_count": ${pane_count},
+  "updated_at_utc": "${now_utc}"
+}
+EOF
+}
+
+read_project_state_field() {
+  local field="$1"
+  local session_file
+  session_file="$(project_session_file)"
+  [[ -f "$session_file" ]] || return 1
+
+  case "$field" in
+    pane_count)
+      sed -nE 's/.*"pane_count":[[:space:]]*([0-9]+).*/\1/p' "$session_file" | head -n1
+      ;;
+    session_name)
+      sed -nE 's/.*"session_name":[[:space:]]*"([^"]+)".*/\1/p' "$session_file" | head -n1
+      ;;
+    default_agent)
+      sed -nE 's/.*"default_agent":[[:space:]]*"([^"]+)".*/\1/p' "$session_file" | head -n1
+      ;;
+    base_branch)
+      sed -nE 's/.*"base_branch":[[:space:]]*"([^"]*)".*/\1/p' "$session_file" | head -n1
+      ;;
+    refresh_minutes)
+      sed -nE 's/.*"refresh_minutes":[[:space:]]*([0-9]+).*/\1/p' "$session_file" | head -n1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+project_refresh_minutes() {
+  local refresh
+  refresh="$(read_refresh_from_config || true)"
+  if [[ -n "$refresh" ]]; then
+    echo "$refresh"
+    return 0
+  fi
+  refresh="$(read_project_state_field refresh_minutes || true)"
+  if [[ -n "$refresh" ]]; then
+    echo "$refresh"
+    return 0
+  fi
+  echo "$DEFAULT_REFRESH_MINUTES"
+}
+
+project_base_branch() {
+  local base
+  base="$(read_project_state_field base_branch || true)"
+  if [[ -n "$base" ]]; then
+    echo "$base"
+    return 0
+  fi
+  detect_base_branch
+}
+
+project_default_agent() {
+  resolve_default_agent
+}
+
+project_pane_count() {
+  local panes_file
+  panes_file="$(project_panes_file)"
+  if [[ ! -f "$panes_file" ]]; then
+    echo "0"
+    return 0
+  fi
+  awk 'END { print NR+0 }' "$panes_file"
+}
+
+sync_project_state() {
+  local session_name pane_count default_agent base_branch refresh_minutes
+  session_name="$(read_project_state_field session_name || true)"
+  if [[ -z "$session_name" ]]; then
+    session_name="$(session_name_from_repo)"
+  fi
+  pane_count="$(project_pane_count)"
+  default_agent="$(project_default_agent)"
+  base_branch="$(project_base_branch)"
+  refresh_minutes="$(project_refresh_minutes)"
+  write_project_state "$session_name" "$pane_count" "$default_agent" "$base_branch" "$refresh_minutes"
+}
+
+session_exists() {
+  local session_name="$1"
+  list_session_names | grep -Fxq "$session_name"
+}
+
+strip_ansi() {
+  sed -E $'s/\x1b\\[[0-9;]*m//g'
+}
+
+list_session_names() {
+  zellij list-sessions 2>/dev/null | strip_ansi | awk '{print $1}'
+}
+
+session_line() {
+  local session_name="$1"
+  zellij list-sessions 2>/dev/null | strip_ansi | grep -E "^${session_name}[[:space:]]" || true
+}
+
+session_is_exited() {
+  local session_name="$1"
+  session_line "$session_name" | grep -q '(EXITED'
+}
+
+ensure_agent_workspace() {
+  local pane_number="$1"
+  local base_branch="$2"
+  local repo branch worktree
+  repo="$(repo_root)"
+  branch="$(agent_branch_name "$pane_number")"
+  worktree="$(agent_worktree_path "$pane_number")"
+
+  if [[ ! -d "$worktree" ]]; then
+    mkdir -p "$(dirname "$worktree")"
+    if git -C "$repo" show-ref --verify --quiet "refs/heads/${branch}"; then
+      git -C "$repo" worktree add "$worktree" "$branch" >/dev/null
+    else
+      if [[ -n "$base_branch" ]]; then
+        git -C "$repo" worktree add -b "$branch" "$worktree" "$base_branch" >/dev/null
+      else
+        git -C "$repo" worktree add -b "$branch" "$worktree" >/dev/null
+      fi
+    fi
+  fi
+
+  printf "%s\n" "$worktree"
+}
+
+cleanup_agent_workspace() {
+  local pane_number="$1"
+  local repo branch worktree
+  repo="$(repo_root)"
+  branch="$(agent_branch_name "$pane_number")"
+  worktree="$(agent_worktree_path "$pane_number")"
+
+  if [[ -d "$worktree" ]]; then
+    git -C "$repo" worktree remove --force "$worktree" >/dev/null 2>&1 || true
+  fi
+  if git -C "$repo" show-ref --verify --quiet "refs/heads/${branch}"; then
+    git -C "$repo" branch -D "$branch" >/dev/null 2>&1 || true
+  fi
+}
+
+ensure_live_project_session() {
+  local session_name
+  session_name="$(session_name_from_repo)"
+
+  if ! session_exists "$session_name"; then
+    die "no session found for this project (${session_name}); start with '${APP_NAME} ${DEFAULT_PANES}'"
+  fi
+
+  if session_is_exited "$session_name"; then
+    die "session '${session_name}' is exited; run '${APP_NAME} resume' first"
+  fi
+}
+
+next_pane_number() {
+  local panes_file
+  panes_file="$(project_panes_file)"
+  if [[ ! -f "$panes_file" ]]; then
+    echo "1"
+    return 0
+  fi
+
+  awk -F '\t' 'BEGIN{max=0} {if ($1+0>max) max=$1+0} END{print max+1}' "$panes_file"
+}
+
+append_pane_registry() {
+  local pane_number="$1"
+  local pane_type="$2"
+  local pane_name="$3"
+  local pane_command="$4"
+  local pane_cwd="$5"
+  local pane_worktree="$6"
+  local pane_branch="$7"
+  local pane_tab="$8"
+  local pane_slot="$9"
+  local pane_row="${10}"
+  local pane_col="${11}"
+  local panes_file state_dir
+  state_dir="$(project_state_dir)"
+  panes_file="$(project_panes_file)"
+  mkdir -p "$state_dir"
+  printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+    "$pane_number" "$pane_type" "$pane_name" "$pane_command" "$pane_cwd" "$pane_worktree" "$pane_branch" \
+    "$pane_tab" "$pane_slot" "$pane_row" "$pane_col" >>"$panes_file"
+}
+
+pane_position_from_slot() {
+  local slot="$1"
+  case "$slot" in
+    1) echo "1 1" ;;
+    2) echo "1 2" ;;
+    3) echo "2 1" ;;
+    4) echo "2 2" ;;
+    *) die "invalid slot: $slot" ;;
+  esac
+}
+
+pane_tab_slot() {
+  local pane_number="$1"
+  local tab slot
+  tab=$(( ((pane_number - 1) / 4) + 1 ))
+  slot=$(( ((pane_number - 1) % 4) + 1 ))
+  echo "$tab $slot"
+}
+
+pane_line() {
+  local pane_number="$1"
+  local panes_file
+  panes_file="$(project_panes_file)"
+  [[ -f "$panes_file" ]] || return 1
+  awk -F '\t' -v n="$pane_number" '$1 == n { print; exit }' "$panes_file"
+}
+
+pane_field() {
+  local pane_number="$1"
+  local field_idx="$2"
+  local line
+  line="$(pane_line "$pane_number" || true)"
+  [[ -n "$line" ]] || return 1
+  awk -F '\t' -v i="$field_idx" '{print $i}' <<<"$line"
+}
+
+remove_pane_registry() {
+  local pane_number="$1"
+  local panes_file
+  panes_file="$(project_panes_file)"
+  [[ -f "$panes_file" ]] || return 0
+  awk -F '\t' -v n="$pane_number" '$1 != n { print }' "$panes_file" >"${panes_file}.tmp"
+  mv "${panes_file}.tmp" "$panes_file"
+}
+
+initialize_pane_registry() {
+  local pane_count="$1"
+  local default_agent="$2"
+  local base_branch="$3"
+  local panes_file state_dir i tab slot row col
+  local worktree branch cwd
+  state_dir="$(project_state_dir)"
+  panes_file="$(project_panes_file)"
+  mkdir -p "$state_dir"
+  : >"$panes_file"
+  for ((i=1; i<=pane_count; i++)); do
+    read -r tab slot <<<"$(pane_tab_slot "$i")"
+    read -r row col <<<"$(pane_position_from_slot "$slot")"
+    if is_git_repo; then
+      worktree="$(ensure_agent_workspace "$i" "$base_branch")"
+      branch="$(agent_branch_name "$i")"
+      cwd="$worktree"
+    else
+      worktree="-"
+      branch="-"
+      cwd="$(repo_root)"
+    fi
+    append_pane_registry "$i" "agent" "agent-$i" "$default_agent" "$cwd" "$worktree" "$branch" "$tab" "$slot" "$row" "$col"
+  done
+}
+
+print_project_panes() {
+  local panes_file
+  panes_file="$(project_panes_file)"
+  if [[ ! -f "$panes_file" ]]; then
+    echo "No pane metadata found for this project."
+    return 0
+  fi
+  awk -F '\t' 'BEGIN {
+                 printf "%-6s %-8s %-16s %-7s %-4s %-4s %-18s %s\n", "Pane", "Type", "Name", "Tab", "Slot", "Row", "Branch", "Command";
+               }
+               {
+                 printf "%-6s %-8s %-16s %-7s %-4s %-4s %-18s %s\n", $1, $2, $3, $8, $9, $10, $7, $4;
+               }' "$panes_file"
+}
+
+run_action_in_session() {
+  local session_name="$1"
+  shift
+  zellij --session "$session_name" action "$@"
+}
+
+helper_command_bar_script() {
+  printf "%s/command_bar.py\n" "$HELPER_ROOT"
+}
+
+helper_monitor_script() {
+  printf "%s/monitor.py\n" "$HELPER_ROOT"
+}
+
+write_helper_scripts() {
+  mkdir -p "$HELPER_ROOT"
+
+  cat >"$(helper_command_bar_script)" <<'PYEOF'
+#!/usr/bin/env python3
+import argparse
+import os
+import re
+import shlex
+import subprocess
+import sys
+from typing import List, Optional, Sequence, Tuple
+
+import readline
+
+TOP_LEVEL_COMMANDS = [
+    "new",
+    "claude",
+    "codex",
+    "shell",
+    "monitor",
+    "kill",
+    "focus",
+    "panes",
+    "status",
+    "diff",
+    "pr",
+    "merge",
+    "cleanup",
+    "settings",
+    "help",
+    "list",
+    "?",
+]
+
+SETTINGS_KEYS = ["default_agent", "refresh"]
+AGENT_TARGETS = ["new", "agent", "claude", "codex"]
+LINE_COUNT_HINTS = ["-50", "-100", "-200"]
+
+
+def read_pane_numbers(path: Optional[str]) -> List[str]:
+    if not path or not os.path.exists(path):
+        return []
+    out: List[str] = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            fields = line.rstrip("\n").split("\t")
+            if fields and fields[0].isdigit():
+                out.append(fields[0])
+    return sorted(set(out), key=lambda x: int(x))
+
+
+def safe_split(line: str) -> List[str]:
+    try:
+        return shlex.split(line)
+    except ValueError:
+        return line.strip().split()
+
+
+def tokens_for_completion(line: str) -> List[str]:
+    tokens = safe_split(line)
+    if line.endswith(" "):
+        tokens.append("")
+    return tokens
+
+
+def completion_candidates(line: str, pane_ids: Sequence[str]) -> List[str]:
+    tokens = tokens_for_completion(line)
+    if not tokens:
+        return TOP_LEVEL_COMMANDS + list(pane_ids)
+
+    first = tokens[0]
+
+    if len(tokens) == 1:
+        if first.isdigit():
+            return [">"]
+        return TOP_LEVEL_COMMANDS + list(pane_ids)
+
+    if first == "settings":
+        if len(tokens) == 2:
+            return SETTINGS_KEYS
+        if tokens[1] == "default_agent":
+            return ["claude", "codex"]
+        if tokens[1] == "refresh":
+            return ["1", "2", "5", "10"]
+        return []
+
+    if first in {"kill", "focus", "diff", "pr", "merge"}:
+        if len(tokens) == 2:
+            return list(pane_ids)
+        return []
+
+    if first in {"?", "review"}:
+        return list(pane_ids)
+
+    if first.isdigit():
+        if len(tokens) == 2:
+            return [">"]
+        if tokens[1] != ">":
+            return []
+        if len(tokens) == 3:
+            return list(pane_ids) + AGENT_TARGETS
+        last = tokens[-1]
+        if not last or last.startswith("-"):
+            return LINE_COUNT_HINTS
+        return []
+
+    return []
+
+
+class DynamicCompleter:
+    def __init__(self, pane_ids: Sequence[str]) -> None:
+        self.pane_ids = list(pane_ids)
+        self.matches: List[str] = []
+
+    def __call__(self, text: str, state: int) -> Optional[str]:
+        if state == 0:
+            line = readline.get_line_buffer()
+            candidates = completion_candidates(line, self.pane_ids)
+            self.matches = [c for c in candidates if c.startswith(text)]
+        try:
+            return self.matches[state]
+        except IndexError:
+            return None
+
+
+def prompt_with_choices(prompt: str, options: Sequence[str]) -> str:
+    prev_completer = readline.get_completer()
+    prev_delims = readline.get_completer_delims()
+    matches: List[str] = []
+
+    def chooser(text: str, state: int) -> Optional[str]:
+        nonlocal matches
+        if state == 0:
+            matches = [o for o in options if o.startswith(text)]
+        try:
+            return matches[state]
+        except IndexError:
+            return None
+
+    readline.set_completer(chooser)
+    readline.set_completer_delims(" \t\n")
+    try:
+        return input(prompt).strip()
+    finally:
+        readline.set_completer(prev_completer)
+        readline.set_completer_delims(prev_delims)
+
+
+def command_help() -> str:
+    return (
+        "Commands:\n"
+        "  new [prompt]          new default-agent pane\n"
+        "  claude [prompt]       new claude pane\n"
+        "  codex [prompt]        new codex pane\n"
+        "  shell [command...]    new shell pane\n"
+        "  monitor               new monitor pane\n"
+        "  <src> > <target> -N [prompt]\n"
+        "                        pipe pane output (target: pane#, new, agent, claude, codex)\n"
+        "  ? <pane...> [question]\n"
+        "                        review panes in a new default-agent pane\n"
+        "  settings [key] [value]\n"
+        "                        keys: default_agent, refresh\n"
+        "  panes | status | kill <n> | focus <n> | diff <n> | pr <n> | merge <n> | cleanup\n"
+        "\n"
+        "Examples:\n"
+        "  new \"fix auth flow\"\n"
+        "  2 > 1 -100\n"
+        "  2 > codex -80 \"debug this\"\n"
+        "  ? 1 3 5 \"which implementation is better?\"\n"
+        "\n"
+        "Press Tab to complete."
+    )
+
+
+def parse_pipe(tokens: Sequence[str]) -> Tuple[Optional[List[str]], Optional[str]]:
+    if len(tokens) < 3 or tokens[1] != ">":
+        return None, "pipe syntax: <source-pane> > <target> -N [prompt]"
+
+    source = tokens[0]
+    if not source.isdigit():
+        return None, "source pane must be a number"
+
+    target = tokens[2]
+    rest = list(tokens[3:])
+    num_lines: Optional[str] = None
+    prompt_parts: List[str] = []
+
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if re.fullmatch(r"-\d+", tok):
+            num_lines = tok[1:]
+            i += 1
+            continue
+        if tok == "-n" and i + 1 < len(rest):
+            num_lines = rest[i + 1]
+            i += 2
+            continue
+        prompt_parts.append(tok)
+        i += 1
+
+    cmd: List[str]
+    if target.isdigit():
+        cmd = ["pipe", source, ">", target]
+    elif target in {"new", "agent"}:
+        cmd = ["pipe", source, ">", "new", "agent"]
+    elif target in {"claude", "codex"}:
+        cmd = ["pipe", source, ">", "new", target]
+    else:
+        return None, f"unsupported pipe target '{target}'"
+
+    cmd.extend(prompt_parts)
+    if num_lines is not None:
+        cmd.extend(["-n", num_lines])
+    return cmd, None
+
+
+def parse_review_shortcut(tokens: Sequence[str]) -> Tuple[Optional[List[str]], Optional[str]]:
+    pane_ids: List[str] = []
+    i = 1
+    while i < len(tokens) and tokens[i].isdigit():
+        pane_ids.append(tokens[i])
+        i += 1
+    if len(pane_ids) < 2:
+        return None, "review syntax: ? <pane-a> <pane-b> [pane-c ...] [question]"
+    return ["review", *pane_ids, *tokens[i:]], None
+
+
+def resolve_settings(tokens: Sequence[str]) -> Tuple[Optional[List[str]], Optional[str]]:
+    key = tokens[1] if len(tokens) >= 2 else ""
+    value = tokens[2] if len(tokens) >= 3 else ""
+
+    if not key:
+        print("settings keys: default_agent, refresh")
+        key = prompt_with_choices("settings key> ", SETTINGS_KEYS)
+        if not key:
+            return None, "settings cancelled"
+
+    if key not in SETTINGS_KEYS:
+        return None, f"unknown settings key '{key}'"
+
+    if not value:
+        if key == "default_agent":
+            print("default_agent options: claude, codex, or any executable in PATH")
+            value = prompt_with_choices("default_agent> ", ["claude", "codex"])
+        elif key == "refresh":
+            print("refresh is in minutes (positive integer). Suggestions: 1, 2, 5, 10")
+            value = prompt_with_choices("refresh minutes> ", ["1", "2", "5", "10"])
+        if not value:
+            return None, "settings cancelled"
+
+    return ["settings", key, value], None
+
+
+def normalize(tokens: Sequence[str]) -> Tuple[Optional[List[str]], Optional[str], bool]:
+    if not tokens:
+        return [], None, False
+
+    first = tokens[0]
+
+    if first == "help":
+        return None, None, True
+
+    if first == "list":
+        return ["panes"], None, False
+
+    if first == "new":
+        if len(tokens) == 1:
+            return ["new"], None, False
+        return ["new", "agent", " ".join(tokens[1:])], None, False
+
+    if first in {"claude", "codex"}:
+        if len(tokens) == 1:
+            return ["new", first], None, False
+        return ["new", first, " ".join(tokens[1:])], None, False
+
+    if first == "shell":
+        return ["new", "shell", *tokens[1:]], None, False
+
+    if first == "monitor":
+        return ["new", "monitor"], None, False
+
+    if first == "?":
+        cmd, err = parse_review_shortcut(tokens)
+        return cmd, err, False
+
+    if first == "settings":
+        cmd, err = resolve_settings(tokens)
+        return cmd, err, False
+
+    if first.isdigit():
+        cmd, err = parse_pipe(tokens)
+        return cmd, err, False
+
+    return list(tokens), None, False
+
+
+def run_hivemind(hivemind_path: str, tokens: Sequence[str]) -> int:
+    cmd = [hivemind_path, *tokens]
+    proc = subprocess.run(cmd, text=True, capture_output=True)
+
+    out = proc.stdout.strip()
+    err = proc.stderr.strip()
+    if out:
+        print(out)
+    if err:
+        print(err, file=sys.stderr)
+
+    if proc.returncode != 0 or out or err:
+        input("Press Enter to close...")
+    return proc.returncode
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--hivemind", required=True)
+    parser.add_argument("--panes-file")
+    args = parser.parse_args()
+
+    pane_ids = read_pane_numbers(args.panes_file)
+    readline.parse_and_bind("tab: complete")
+    readline.set_completer_delims(" \t\n")
+    readline.set_completer(DynamicCompleter(pane_ids))
+
+    print(command_help())
+
+    while True:
+        try:
+            line = input("hivemind> ").strip()
+        except EOFError:
+            return 0
+
+        if not line:
+            return 0
+
+        try:
+            tokens = shlex.split(line)
+        except ValueError as exc:
+            print(f"parse error: {exc}", file=sys.stderr)
+            continue
+
+        normalized, err, show_help = normalize(tokens)
+        if show_help:
+            print(command_help())
+            continue
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            continue
+        if normalized is None:
+            continue
+        if not normalized:
+            return 0
+        return run_hivemind(args.hivemind, normalized)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PYEOF
+  chmod +x "$(helper_command_bar_script)"
+
+  cat >"$(helper_monitor_script)" <<'PYEOF'
+#!/usr/bin/env python3
+import argparse
+import datetime as dt
+import os
+import subprocess
+import sys
+import time
+from typing import List, Dict
+
+
+def sh(cmd: List[str], cwd: str = None) -> str:
+    proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def read_panes(path: str) -> List[Dict[str, str]]:
+    if not os.path.exists(path):
+        return []
+    out: List[Dict[str, str]] = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 11:
+                continue
+            out.append(
+                {
+                    "num": parts[0],
+                    "type": parts[1],
+                    "name": parts[2],
+                    "cmd": parts[3],
+                    "cwd": parts[4],
+                    "worktree": parts[5],
+                    "branch": parts[6],
+                }
+            )
+    return out
+
+
+def shortstat(worktree: str, base: str) -> str:
+    if not worktree or worktree == "-" or not os.path.isdir(worktree):
+        return "n/a"
+    s = sh(["git", "diff", "--shortstat", base], cwd=worktree)
+    return s if s else "no changes"
+
+
+def last_commit(worktree: str) -> str:
+    if not worktree or worktree == "-" or not os.path.isdir(worktree):
+        return "-"
+    s = sh(["git", "log", "-1", "--oneline"], cwd=worktree)
+    return s if s else "-"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repo-root", required=True)
+    parser.add_argument("--panes-file", required=True)
+    parser.add_argument("--refresh-minutes", type=int, default=2)
+    parser.add_argument("--base-branch", default="")
+    args = parser.parse_args()
+
+    base = args.base_branch or "main"
+    refresh_seconds = max(1, args.refresh_minutes) * 60
+
+    while True:
+        panes = read_panes(args.panes_file)
+        agents = [p for p in panes if p["type"] == "agent"]
+        now = dt.datetime.now().strftime("%H:%M:%S")
+        lines = []
+        lines.append(f"Hivemind Monitor | {os.path.basename(args.repo_root)} | agents={len(agents)} | refreshed {now}")
+        lines.append("-" * 88)
+
+        if not panes:
+            lines.append("No panes registered.")
+        else:
+            for p in panes:
+                if p["type"] == "agent":
+                    stat = shortstat(p["worktree"], base)
+                    commit = last_commit(p["worktree"])
+                    lines.append(f"[{p['num']}] {p['name']} ({p['branch']})")
+                    lines.append(f"    {stat}")
+                    lines.append(f"    last: {commit}")
+                else:
+                    lines.append(f"[{p['num']}] {p['name']} ({p['type']}) cmd={p['cmd']}")
+        sys.stdout.write("\x1b[2J\x1b[H")
+        sys.stdout.write("\n".join(lines) + "\n")
+        sys.stdout.flush()
+        time.sleep(refresh_seconds)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PYEOF
+  chmod +x "$(helper_monitor_script)"
+}
+
+focus_tab_anchor() {
+  local session_name="$1"
+  local tab_index="$2"
+  local i
+  run_action_in_session "$session_name" go-to-tab "$tab_index" >/dev/null 2>&1 || true
+  for ((i=0; i<4; i++)); do
+    run_action_in_session "$session_name" move-focus up >/dev/null 2>&1 || true
+    run_action_in_session "$session_name" move-focus left >/dev/null 2>&1 || true
+  done
+}
+
+focus_tab_cell() {
+  local session_name="$1"
+  local tab_index="$2"
+  local row="$3"
+  local col="$4"
+  focus_tab_anchor "$session_name" "$tab_index"
+  if [[ "$row" == "2" ]]; then
+    run_action_in_session "$session_name" move-focus down >/dev/null 2>&1 || true
+  fi
+  if [[ "$col" == "2" ]]; then
+    run_action_in_session "$session_name" move-focus right >/dev/null 2>&1 || true
+  fi
+}
+
+focus_pane_number() {
+  local session_name="$1"
+  local pane_number="$2"
+  local tab row col
+  tab="$(pane_field "$pane_number" 8 || true)"
+  row="$(pane_field "$pane_number" 10 || true)"
+  col="$(pane_field "$pane_number" 11 || true)"
+  [[ -n "$tab" ]] || die "pane ${pane_number} not found"
+  [[ -n "$row" ]] || die "pane ${pane_number} has no row metadata"
+  [[ -n "$col" ]] || die "pane ${pane_number} has no col metadata"
+  focus_tab_cell "$session_name" "$tab" "$row" "$col"
+}
+
+build_shell_line() {
+  local out="" arg quoted
+  for arg in "$@"; do
+    printf -v quoted '%q' "$arg"
+    out="${out}${out:+ }${quoted}"
+  done
+  printf "%s" "$out"
+}
+
+send_line_to_focused_pane() {
+  local session_name="$1"
+  local line="$2"
+  run_action_in_session "$session_name" write-chars "$line"
+  run_action_in_session "$session_name" write 10
+}
+
+send_text_to_focused_pane() {
+  local session_name="$1"
+  local text="$2"
+  run_action_in_session "$session_name" write-chars "$text"
+  run_action_in_session "$session_name" write 10
+}
+
+capture_pane_output() {
+  local source_pane="$1"
+  local num_lines="$2"
+  local session_name tmp
+  session_name="$(session_name_from_repo)"
+  focus_pane_number "$session_name" "$source_pane"
+  tmp="$(mktemp)"
+  run_action_in_session "$session_name" dump-screen --full "$tmp"
+  tail -n "$num_lines" "$tmp"
+  rm -f "$tmp"
+}
+
+tab_name_for_index() {
+  local tab_index="$1"
+  local start end
+  start=$(( (tab_index - 1) * 4 + 1 ))
+  end=$(( start + 3 ))
+  printf "Panes %d-%d\n" "$start" "$end"
+}
+
+create_container_pane() {
+  local session_name="$1"
+  local pane_name="$2"
+  local cwd="$3"
+  local tab="$4"
+  local slot="$5"
+  local row="$6"
+  local col="$7"
+
+  if [[ "$slot" == "1" ]]; then
+    run_action_in_session "$session_name" new-tab --cwd "$cwd" --name "$(tab_name_for_index "$tab")"
+  else
+    case "$slot" in
+      2)
+        focus_tab_cell "$session_name" "$tab" "1" "1"
+        run_action_in_session "$session_name" new-pane --direction right --cwd "$cwd"
+        ;;
+      3)
+        focus_tab_cell "$session_name" "$tab" "1" "1"
+        run_action_in_session "$session_name" new-pane --direction down --cwd "$cwd"
+        ;;
+      4)
+        focus_tab_cell "$session_name" "$tab" "1" "2"
+        run_action_in_session "$session_name" new-pane --direction down --cwd "$cwd"
+        ;;
+      *)
+        die "unsupported slot: $slot"
+        ;;
+    esac
+  fi
+
+  focus_tab_cell "$session_name" "$tab" "$row" "$col"
+  run_action_in_session "$session_name" rename-pane "$pane_name" >/dev/null 2>&1 || true
+}
+
+open_command_bar() {
+  local session_name repo hpath script panes_file
+  ensure_live_project_session
+  require_command python3
+  write_helper_scripts
+  session_name="$(session_name_from_repo)"
+  repo="$(repo_root)"
+  hpath="$(self_path)"
+  script="$(helper_command_bar_script)"
+  panes_file="$(project_panes_file)"
+  run_action_in_session "$session_name" new-pane --floating --close-on-exit --name "command-bar" --cwd "$repo" -- \
+    python3 "$script" --hivemind "$hpath" --panes-file "$panes_file"
+}
+
+write_layout() {
+  local session_name="$1"
+  local pane_count="$2"
+  local agent_command="$3"
+  local repo_cwd="$4"
+  local layout_path
+
+  mkdir -p "$LAYOUT_ROOT"
+  layout_path="${LAYOUT_ROOT}/${session_name}-${pane_count}.kdl"
+
+  LAYOUT_AGENT_COMMAND="$agent_command"
+  LAYOUT_REPO_CWD="$repo_cwd"
+  layout_for_count "$pane_count" >"$layout_path"
+  printf "%s\n" "$layout_path"
+}
+
+write_runtime_config() {
+  local session_name="$1"
+  local config_path
+
+  mkdir -p "$CONFIG_ROOT"
+  config_path="${CONFIG_ROOT}/${session_name}.kdl"
+
+  {
+    echo "mouse_mode true"
+    echo "session_serialization false"
+    echo "disable_session_metadata true"
+    if [[ "${HIVEMIND_WHITE_LABEL:-1}" == "1" ]]; then
+      echo "show_startup_tips false"
+      echo "show_release_notes false"
+    fi
+    cat <<'EOF'
+keybinds {
+  shared_except "locked" {
+    bind "Ctrl q" { Detach; }
+    bind "Alt Tab" { FocusNextPane; }
+    bind "Alt Shift Tab" { FocusPreviousPane; }
+    bind "Ctrl Space" {
+      Run "python3" {
+        args "PLACEHOLDER_COMMAND_BAR_SCRIPT" "--hivemind" "PLACEHOLDER_SELF" "--panes-file" "PLACEHOLDER_PANES_FILE";
+        close_on_exit true;
+        floating true;
+      };
+    }
+    bind "Alt f" { ToggleFocusFullscreen; }
+    bind "Alt 1" { Run "bash" { args "-lc" "PLACEHOLDER_SELF_SH _focus 1"; in_place true; close_on_exit true; }; }
+    bind "Alt 2" { Run "bash" { args "-lc" "PLACEHOLDER_SELF_SH _focus 2"; in_place true; close_on_exit true; }; }
+    bind "Alt 3" { Run "bash" { args "-lc" "PLACEHOLDER_SELF_SH _focus 3"; in_place true; close_on_exit true; }; }
+    bind "Alt 4" { Run "bash" { args "-lc" "PLACEHOLDER_SELF_SH _focus 4"; in_place true; close_on_exit true; }; }
+    bind "Alt 5" { Run "bash" { args "-lc" "PLACEHOLDER_SELF_SH _focus 5"; in_place true; close_on_exit true; }; }
+    bind "Alt 6" { Run "bash" { args "-lc" "PLACEHOLDER_SELF_SH _focus 6"; in_place true; close_on_exit true; }; }
+    bind "Alt 7" { Run "bash" { args "-lc" "PLACEHOLDER_SELF_SH _focus 7"; in_place true; close_on_exit true; }; }
+    bind "Alt 8" { Run "bash" { args "-lc" "PLACEHOLDER_SELF_SH _focus 8"; in_place true; close_on_exit true; }; }
+    bind "Alt 9" { Run "bash" { args "-lc" "PLACEHOLDER_SELF_SH _focus 9"; in_place true; close_on_exit true; }; }
+  }
+}
+EOF
+  } >"$config_path"
+
+  # Fill runtime command path placeholders after file write.
+  local self self_sh command_bar_script panes_file
+  self="$(self_path)"
+  self_sh="$(build_shell_line "$(self_path)")"
+  self="$(kdl_escape "${self}")"
+  self_sh="$(kdl_escape "${self_sh}")"
+  command_bar_script="$(kdl_escape "$(helper_command_bar_script)")"
+  panes_file="$(kdl_escape "$(project_panes_file)")"
+  sed -i.bak "s|PLACEHOLDER_SELF_SH|${self_sh}|g" "$config_path"
+  sed -i.bak "s|PLACEHOLDER_SELF|${self}|g" "$config_path"
+  sed -i.bak "s|PLACEHOLDER_COMMAND_BAR_SCRIPT|${command_bar_script}|g" "$config_path"
+  sed -i.bak "s|PLACEHOLDER_PANES_FILE|${panes_file}|g" "$config_path"
+  rm -f "${config_path}.bak"
+
+  printf "%s\n" "$config_path"
+}
+
+zellij_options_help() {
+  if [[ -z "$ZELLIJ_OPTIONS_HELP_CACHE" ]]; then
+    ZELLIJ_OPTIONS_HELP_CACHE="$(zellij options --help 2>&1 || true)"
+  fi
+  printf "%s\n" "$ZELLIJ_OPTIONS_HELP_CACHE"
+}
+
+zellij_supports_option() {
+  local option="$1"
+  zellij_options_help | grep -q -- "$option"
+}
+
+start_session() {
+  local pane_count="$1"
+  local session_name layout_path config_path default_agent repo base_branch refresh_minutes
+  local -a cmd
+  session_name="$(session_name_from_repo)"
+  default_agent="$(resolve_default_agent)"
+  require_command "$default_agent"
+  repo="$(repo_root)"
+  base_branch="$(detect_base_branch)"
+  refresh_minutes="$(project_refresh_minutes)"
+  write_helper_scripts
+  initialize_pane_registry "$pane_count" "$default_agent" "$base_branch"
+  layout_path="$(write_layout "$session_name" "$pane_count" "$default_agent" "$repo")"
+  config_path="$(write_runtime_config "$session_name")"
+  write_project_state "$session_name" "$pane_count" "$default_agent" "$base_branch" "$refresh_minutes"
+
+  # Always start from a clean session state for deterministic behavior.
+  zellij kill-session "$session_name" >/dev/null 2>&1 || true
+  zellij delete-session "$session_name" >/dev/null 2>&1 || true
+
+  # Start or attach to the repo-scoped session using a generated layout file.
+  cmd=(zellij --config "$config_path" options \
+    --session-name "$session_name" \
+    --default-layout "$layout_path")
+
+  if zellij_supports_option '--attach-to-session'; then
+    cmd+=(--attach-to-session false)
+  fi
+  # White-label startup flags as a compatibility layer for zellij versions
+  # that may ignore config-based startup toggles.
+  if [[ "${HIVEMIND_WHITE_LABEL:-1}" == "1" ]]; then
+    if zellij_supports_option '--show-startup-tips'; then
+      cmd+=(--show-startup-tips false)
+    fi
+    if zellij_supports_option '--show-release-notes'; then
+      cmd+=(--show-release-notes false)
+    fi
+  fi
+
+  exec "${cmd[@]}"
+}
+
+attach_session() {
+  local session_name
+  session_name="$(read_project_state_field session_name || true)"
+  if [[ -z "$session_name" ]]; then
+    session_name="$(session_name_from_repo)"
+  fi
+  if ! session_exists "$session_name"; then
+    die "no session found for this project (${session_name}); start with '${APP_NAME} ${DEFAULT_PANES}'"
+  fi
+  if session_is_exited "$session_name"; then
+    die "session '${session_name}' is exited; run '${APP_NAME} resume' to start fresh"
+  fi
+  exec zellij attach "$session_name"
+}
+
+resume_session() {
+  local session_name pane_count
+  session_name="$(session_name_from_repo)"
+
+  if session_exists "$session_name" && ! session_is_exited "$session_name"; then
+    exec zellij attach "$session_name"
+  fi
+
+  # If an exited session exists, remove it and restart from recorded state.
+  if session_is_exited "$session_name"; then
+    zellij delete-session "$session_name" >/dev/null 2>&1 || true
+  fi
+
+  pane_count="$(read_project_state_field pane_count || true)"
+  if [[ -z "$pane_count" ]]; then
+    pane_count="$DEFAULT_PANES"
+  fi
+  validate_pane_count "$pane_count"
+  start_session "$pane_count"
+}
+
+list_sessions() {
+  zellij list-sessions
+}
+
+stop_session() {
+  local session_name
+  session_name="$(session_name_from_repo)"
+
+  if zellij kill-session "$session_name" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  # Exited sessions need delete-session instead of kill-session.
+  if zellij delete-session "$session_name" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  # Legacy fallback for older zellij versions.
+  if zellij kill-sessions "$session_name" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if zellij delete-sessions "$session_name" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  die "failed to stop session '${session_name}' (it may not exist)"
+}
+
+clean_project_state() {
+  local state_dir repo tree_root branch
+  state_dir="$(project_state_dir)"
+  repo="$(repo_root)"
+  tree_root="$(project_tree_root)"
+
+  if is_git_repo && [[ -d "$tree_root" ]]; then
+    while IFS= read -r -d '' path; do
+      git -C "$repo" worktree remove --force "$path" >/dev/null 2>&1 || rm -rf "$path"
+    done < <(find "$tree_root" -mindepth 1 -maxdepth 1 -type d -print0)
+
+    while IFS= read -r branch; do
+      [[ -n "$branch" ]] || continue
+      git -C "$repo" branch -D "$branch" >/dev/null 2>&1 || true
+    done < <(git -C "$repo" branch --format='%(refname:short)' | grep "^${BRANCH_PREFIX}" || true)
+  fi
+
+  rm -rf "$state_dir"
+}
+
+status_session() {
+  local session_name pane_count default_agent base_branch refresh_minutes line
+  session_name="$(session_name_from_repo)"
+  pane_count="$(project_pane_count)"
+  default_agent="$(project_default_agent)"
+  base_branch="$(project_base_branch)"
+  refresh_minutes="$(project_refresh_minutes)"
+  line="$(session_line "$session_name")"
+
+  echo "Session: ${session_name}"
+  if [[ -n "$line" ]]; then
+    echo "State: ${line#${session_name} }"
+  else
+    echo "State: not running"
+  fi
+  echo "Pane count (active): ${pane_count}"
+  echo "Default agent: ${default_agent}"
+  echo "Base branch: ${base_branch:-n/a}"
+  echo "Refresh minutes: ${refresh_minutes}"
+  echo
+  print_project_panes
+}
+
+settings_command() {
+  local key="${1:-}"
+  local value="${2:-}"
+  case "$key" in
+    default_agent)
+      [[ -n "$value" ]] || die "usage: ${APP_NAME} settings default_agent <agent-binary>"
+      write_default_agent_to_config "$value"
+      sync_project_state
+      echo "default_agent set to '${value}' in $(global_config_file)"
+      ;;
+    refresh)
+      [[ -n "$value" ]] || die "usage: ${APP_NAME} settings refresh <minutes>"
+      if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+        die "refresh must be a positive integer (minutes)"
+      fi
+      write_refresh_to_config "$value"
+      sync_project_state
+      echo "refresh_minutes set to '${value}' in $(global_config_file)"
+      ;;
+    *)
+      die "usage: ${APP_NAME} settings {default_agent <binary>|refresh <minutes>}"
+      ;;
+  esac
+}
+
+agent_binary_for_kind() {
+  local kind="$1"
+  case "$kind" in
+    agent) project_default_agent ;;
+    claude) echo "claude" ;;
+    codex) echo "codex" ;;
+    *) die "unknown agent kind: ${kind}" ;;
+  esac
+}
+
+close_pane_if_live() {
+  local pane_number="$1"
+  local session_name
+  session_name="$(session_name_from_repo)"
+  if ! session_exists "$session_name"; then
+    return 0
+  fi
+  if session_is_exited "$session_name"; then
+    return 0
+  fi
+  focus_pane_number "$session_name" "$pane_number"
+  run_action_in_session "$session_name" close-pane >/dev/null 2>&1 || true
+}
+
+create_agent_pane() {
+  local agent_kind="$1"
+  local prompt="${2:-}"
+  local session_name pane_number pane_name repo base_branch
+  local tab slot row col worktree branch cwd agent_cmd launch_line
+  local -a launch_args
+  ensure_live_project_session
+  session_name="$(session_name_from_repo)"
+  pane_number="$(next_pane_number)"
+  pane_name="agent-${pane_number}"
+  agent_cmd="$(agent_binary_for_kind "$agent_kind")"
+  require_command "$agent_cmd"
+  repo="$(repo_root)"
+  read -r tab slot <<<"$(pane_tab_slot "$pane_number")"
+  read -r row col <<<"$(pane_position_from_slot "$slot")"
+
+  if is_git_repo; then
+    base_branch="$(project_base_branch)"
+    worktree="$(ensure_agent_workspace "$pane_number" "$base_branch")"
+    branch="$(agent_branch_name "$pane_number")"
+    cwd="$worktree"
+  else
+    worktree="-"
+    branch="-"
+    cwd="$repo"
+  fi
+
+  create_container_pane "$session_name" "$pane_name" "$cwd" "$tab" "$slot" "$row" "$col"
+
+  launch_args=("$agent_cmd")
+  if [[ -n "$prompt" ]]; then
+    launch_args+=("$prompt")
+  fi
+  launch_line="$(build_shell_line "${launch_args[@]}")"
+  send_line_to_focused_pane "$session_name" "$launch_line"
+
+  append_pane_registry "$pane_number" "agent" "$pane_name" "$agent_cmd" "$cwd" "$worktree" "$branch" "$tab" "$slot" "$row" "$col"
+  sync_project_state
+}
+
+create_shell_pane() {
+  local session_name pane_number pane_name repo command_text launch_line
+  local tab slot row col
+  ensure_live_project_session
+  session_name="$(session_name_from_repo)"
+  pane_number="$(next_pane_number)"
+  pane_name="shell-${pane_number}"
+  repo="$(repo_root)"
+  read -r tab slot <<<"$(pane_tab_slot "$pane_number")"
+  read -r row col <<<"$(pane_position_from_slot "$slot")"
+  create_container_pane "$session_name" "$pane_name" "$repo" "$tab" "$slot" "$row" "$col"
+
+  if (( $# > 0 )); then
+    command_text="$*"
+    launch_line="$(build_shell_line "$@")"
+    send_line_to_focused_pane "$session_name" "$launch_line"
+  else
+    command_text="$SHELL"
+  fi
+
+  append_pane_registry "$pane_number" "shell" "$pane_name" "$command_text" "$repo" "-" "-" "$tab" "$slot" "$row" "$col"
+  sync_project_state
+}
+
+create_monitor_pane() {
+  local session_name pane_number pane_name repo tab slot row col
+  local refresh_minutes base_branch script
+  ensure_live_project_session
+  require_command python3
+  write_helper_scripts
+
+  session_name="$(session_name_from_repo)"
+  pane_number="$(next_pane_number)"
+  pane_name="monitor-${pane_number}"
+  repo="$(repo_root)"
+  read -r tab slot <<<"$(pane_tab_slot "$pane_number")"
+  read -r row col <<<"$(pane_position_from_slot "$slot")"
+  create_container_pane "$session_name" "$pane_name" "$repo" "$tab" "$slot" "$row" "$col"
+
+  refresh_minutes="$(project_refresh_minutes)"
+  base_branch="$(project_base_branch)"
+  script="$(helper_monitor_script)"
+  send_line_to_focused_pane "$session_name" \
+    "$(build_shell_line python3 "$script" --repo-root "$repo" --panes-file "$(project_panes_file)" --refresh-minutes "$refresh_minutes" --base-branch "$base_branch")"
+
+  append_pane_registry "$pane_number" "monitor" "$pane_name" "python3 monitor.py" "$repo" "-" "-" "$tab" "$slot" "$row" "$col"
+  sync_project_state
+}
+
+kill_pane_command() {
+  local pane_number="$1"
+  local pane_type
+  pane_type="$(pane_field "$pane_number" 2 || true)"
+  [[ -n "$pane_type" ]] || die "unknown pane: ${pane_number}"
+
+  close_pane_if_live "$pane_number"
+  if [[ "$pane_type" == "agent" && "$(pane_field "$pane_number" 7 || true)" != "-" ]]; then
+    cleanup_agent_workspace "$pane_number"
+  fi
+  remove_pane_registry "$pane_number"
+  sync_project_state
+}
+
+pipe_command() {
+  local source_pane="$1"
+  shift
+  local num_lines=100
+  local context message prompt target target_kind
+  local filtered=()
+
+  [[ "$source_pane" =~ ^[0-9]+$ ]] || die "usage: ${APP_NAME} pipe <source-pane> [>] <target|new ...> [-n <lines>]"
+
+  while (( $# > 0 )); do
+    case "$1" in
+      -n)
+        [[ $# -ge 2 ]] || die "pipe: missing value for -n"
+        num_lines="$2"
+        shift 2
+        ;;
+      '>')
+        shift
+        ;;
+      *)
+        filtered+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  [[ "$num_lines" =~ ^[0-9]+$ ]] || die "pipe: -n must be an integer"
+  ((${#filtered[@]} > 0)) || die "pipe: missing target"
+
+  context="$(capture_pane_output "$source_pane" "$num_lines")"
+  target="${filtered[0]}"
+
+  if [[ "$target" == "new" ]]; then
+    target_kind="agent"
+    if ((${#filtered[@]} > 1)); then
+      case "${filtered[1]}" in
+        agent|claude|codex)
+          target_kind="${filtered[1]}"
+          filtered=("${filtered[@]:2}")
+          ;;
+        *)
+          filtered=("${filtered[@]:1}")
+          ;;
+      esac
+    else
+      filtered=()
+    fi
+
+    if ((${#filtered[@]} > 0)); then
+      prompt="${filtered[*]}"
+    else
+      prompt="Debug this issue."
+    fi
+
+    message=$'Context from pane '"${source_pane}"$' (last '"${num_lines}"$' lines):\n\n'"${context}"$'\n\nTask:\n'"${prompt}"
+    create_agent_pane "$target_kind" "$message"
+    return 0
+  fi
+
+  [[ "$target" =~ ^[0-9]+$ ]] || die "pipe: invalid target '${target}'"
+  ensure_live_project_session
+  message=$'Context from pane '"${source_pane}"$' (last '"${num_lines}"$' lines):\n\n'"${context}"
+  if ((${#filtered[@]} > 1)); then
+    prompt="${filtered[@]:1}"
+    message+=$'\n\nTask:\n'"${prompt}"
+  fi
+  focus_pane_number "$(session_name_from_repo)" "$target"
+  send_text_to_focused_pane "$(session_name_from_repo)" "$message"
+}
+
+review_command() {
+  local args=("$@")
+  local pane_ids=()
+  local question
+  local i token
+  local base branch worktree diff_text prompt
+  local pane_number pane_type
+
+  i=0
+  while (( i < ${#args[@]} )); do
+    token="${args[$i]}"
+    if [[ "$token" =~ ^[0-9]+$ ]]; then
+      pane_ids+=("$token")
+      i=$((i + 1))
+      continue
+    fi
+    break
+  done
+
+  if ((${#pane_ids[@]} < 2)); then
+    die "usage: ${APP_NAME} review <pane-a> <pane-b> [pane-c ...] [question]"
+  fi
+
+  if (( i < ${#args[@]} )); then
+    question="${args[*]:$i}"
+  else
+    question="Which implementation is better and why?"
+  fi
+
+  is_git_repo || die "review requires a git repository"
+  base="$(project_base_branch)"
+  prompt=$'Review the following implementation diffs.\n\nQuestion: '"${question}"$'\n'
+
+  for pane_number in "${pane_ids[@]}"; do
+    pane_type="$(pane_field "$pane_number" 2 || true)"
+    [[ "$pane_type" == "agent" ]] || die "review expects agent panes, got pane ${pane_number} (${pane_type:-unknown})"
+    branch="$(pane_field "$pane_number" 7 || true)"
+    worktree="$(pane_field "$pane_number" 6 || true)"
+    [[ -n "$branch" && "$branch" != "-" ]] || die "pane ${pane_number} has no tracked branch"
+    [[ -n "$worktree" && "$worktree" != "-" ]] || die "pane ${pane_number} has no worktree"
+    diff_text="$(git -C "$worktree" diff "${base}" || true)"
+    prompt+=$'\n=== Pane '"${pane_number}"$' ('"${branch}"$') ===\n'
+    if [[ -n "$diff_text" ]]; then
+      prompt+="${diff_text}"$'\n'
+    else
+      prompt+=$'(no changes)\n'
+    fi
+  done
+
+  create_agent_pane "agent" "$prompt"
+}
+
+diff_command() {
+  local pane_number="$1"
+  local pane_type branch worktree
+  local base
+  pane_type="$(pane_field "$pane_number" 2 || true)"
+  [[ "$pane_type" == "agent" ]] || die "diff expects an agent pane number"
+  branch="$(pane_field "$pane_number" 7 || true)"
+  worktree="$(pane_field "$pane_number" 6 || true)"
+  [[ -n "$branch" && "$branch" != "-" ]] || die "pane ${pane_number} has no tracked branch"
+  [[ -n "$worktree" && "$worktree" != "-" ]] || die "pane ${pane_number} has no worktree"
+  is_git_repo || die "diff requires a git repository"
+  base="$(project_base_branch)"
+  git -C "$worktree" diff "${base}"
+}
+
+pr_command() {
+  local pane_number="$1"
+  shift
+  local pane_type worktree title=""
+  local draft="false"
+  local -a gh_args
+  pane_type="$(pane_field "$pane_number" 2 || true)"
+  [[ "$pane_type" == "agent" ]] || die "pr expects an agent pane number"
+  worktree="$(pane_field "$pane_number" 6 || true)"
+  [[ -n "$worktree" && "$worktree" != "-" ]] || die "pane ${pane_number} has no worktree"
+  require_command gh
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --title)
+        [[ $# -ge 2 ]] || die "pr: missing value for --title"
+        title="$2"
+        shift 2
+        ;;
+      --draft)
+        draft="true"
+        shift
+        ;;
+      *)
+        die "pr: unknown option '$1'"
+        ;;
+    esac
+  done
+
+  gh_args=(pr create --fill)
+  if [[ -n "$title" ]]; then
+    gh_args+=(--title "$title")
+  fi
+  if [[ "$draft" == "true" ]]; then
+    gh_args+=(--draft)
+  fi
+
+  (cd "$worktree" && gh "${gh_args[@]}")
+}
+
+merge_command() {
+  local pane_number="$1"
+  local pane_type branch repo base
+  pane_type="$(pane_field "$pane_number" 2 || true)"
+  [[ "$pane_type" == "agent" ]] || die "merge expects an agent pane number"
+  branch="$(pane_field "$pane_number" 7 || true)"
+  [[ -n "$branch" && "$branch" != "-" ]] || die "pane ${pane_number} has no tracked branch"
+  is_git_repo || die "merge requires a git repository"
+
+  repo="$(repo_root)"
+  base="$(project_base_branch)"
+  git -C "$repo" checkout "$base"
+  git -C "$repo" merge --no-ff "$branch"
+
+  close_pane_if_live "$pane_number"
+  cleanup_agent_workspace "$pane_number"
+  remove_pane_registry "$pane_number"
+  sync_project_state
+}
+
+cleanup_command() {
+  local panes_file
+  local pane_number pane_type branch
+  local base
+  local -a merged_panes=()
+
+  is_git_repo || die "cleanup requires a git repository"
+  panes_file="$(project_panes_file)"
+  [[ -f "$panes_file" ]] || return 0
+  base="$(project_base_branch)"
+
+  while IFS=$'\t' read -r pane_number pane_type _ _ _ _ branch _ _ _ _; do
+    [[ "$pane_type" == "agent" ]] || continue
+    [[ -n "$branch" && "$branch" != "-" ]] || continue
+    if git -C "$(repo_root)" merge-base --is-ancestor "$branch" "$base" >/dev/null 2>&1; then
+      merged_panes+=("$pane_number")
+    fi
+  done <"$panes_file"
+
+  for pane_number in "${merged_panes[@]}"; do
+    close_pane_if_live "$pane_number"
+    cleanup_agent_workspace "$pane_number"
+    remove_pane_registry "$pane_number"
+  done
+  sync_project_state
+}
+
+focus_command() {
+  local pane_number="$1"
+  ensure_live_project_session
+  focus_pane_number "$(session_name_from_repo)" "$pane_number"
+}
+
+print_help() {
+  cat <<EOF
+${APP_NAME} ${APP_VERSION}
+
+Usage:
+  ${APP_NAME} [N]        Start a fresh session for this repo with N panes (default: ${DEFAULT_PANES})
+  ${APP_NAME} attach     Attach to this repo's running session
+  ${APP_NAME} resume     Attach, or restart with previous pane count
+  ${APP_NAME} list       List running zellij sessions
+  ${APP_NAME} status     Show this project's session + pane status
+  ${APP_NAME} panes      List this project's pane metadata
+  ${APP_NAME} focus <pane-number>
+                         Focus a pane by Hivemind pane number
+  ${APP_NAME} command-bar
+                         Open floating in-session command bar
+  ${APP_NAME} new        Open a new agent pane in this project's session
+  ${APP_NAME} new agent [prompt]
+                         Open a new default-agent pane (optionally with prompt)
+  ${APP_NAME} new claude [prompt]
+  ${APP_NAME} new codex [prompt]
+  ${APP_NAME} new shell [command...]
+                         Open a new shell pane (optionally running command)
+  ${APP_NAME} new monitor
+                         Open a monitor pane
+  ${APP_NAME} kill <pane-number>
+  ${APP_NAME} pipe <source-pane> [>] <target-pane|new [agent|claude|codex] [prompt]> [-n lines]
+  ${APP_NAME} review <pane-a> <pane-b> [pane-c ...] [question]
+  ${APP_NAME} diff <pane-number>
+  ${APP_NAME} pr <pane-number> [--title "..."] [--draft]
+  ${APP_NAME} merge <pane-number>
+  ${APP_NAME} cleanup
+  ${APP_NAME} settings default_agent <binary>
+                         Set default agent binary in ~/.hivemind/config.toml
+  ${APP_NAME} settings refresh <minutes>
+                         Set monitor refresh interval in config/state
+  ${APP_NAME} stop       Stop this repo's session
+  ${APP_NAME} clean      Remove local project state (.hivemind/)
+  ${APP_NAME} --help     Show this help
+
+Notes:
+  - Current MVP supports N from 1 to ${MAX_PANES}.
+  - Starts N panes running the default agent command (claude/codex).
+  - For N > 4, panes are split across zellij tabs in groups of 4.
+  - Navigation keys are configured by Hivemind (Alt+Tab, Alt+1..9 via pane numbers, Alt+f, Ctrl+q, Ctrl+Space command bar).
+  - Agent panes use git worktrees at ${TREE_DIR_REL}/agent-N when in a git repo.
+  - Override agent command with HIVEMIND_DEFAULT_AGENT or ~/.hivemind/config.toml (default_agent = "...").
+  - Set HIVEMIND_WHITE_LABEL=0 to keep zellij startup tips/release notes.
+EOF
+}
+
+main() {
+  local arg pane_count subcommand pane_number prompt
+
+  arg="${1:-${DEFAULT_PANES}}"
+  case "$arg" in
+    -h|--help|help)
+      print_help
+      ;;
+    attach)
+      require_command zellij
+      attach_session
+      ;;
+    resume)
+      require_command zellij
+      resume_session
+      ;;
+    list)
+      require_command zellij
+      list_sessions
+      ;;
+    status)
+      require_command zellij
+      status_session
+      ;;
+    panes)
+      print_project_panes
+      ;;
+    focus)
+      require_command zellij
+      pane_number="${2:-}"
+      [[ "$pane_number" =~ ^[0-9]+$ ]] || die "usage: ${APP_NAME} focus <pane-number>"
+      focus_command "$pane_number"
+      ;;
+    command-bar)
+      require_command zellij
+      open_command_bar
+      ;;
+    _open-command-bar)
+      require_command zellij
+      open_command_bar
+      ;;
+    _focus)
+      require_command zellij
+      pane_number="${2:-}"
+      [[ "$pane_number" =~ ^[0-9]+$ ]] || die "usage: ${APP_NAME} _focus <pane-number>"
+      focus_command "$pane_number"
+      ;;
+    new)
+      require_command zellij
+      subcommand="${2:-}"
+      case "$subcommand" in
+        "")
+          create_agent_pane "agent"
+          ;;
+        agent)
+          if (( $# > 2 )); then
+            prompt="${*:3}"
+            create_agent_pane "agent" "$prompt"
+          else
+            create_agent_pane "agent"
+          fi
+          ;;
+        claude)
+          if (( $# > 2 )); then
+            prompt="${*:3}"
+            create_agent_pane "claude" "$prompt"
+          else
+            create_agent_pane "claude"
+          fi
+          ;;
+        codex)
+          if (( $# > 2 )); then
+            prompt="${*:3}"
+            create_agent_pane "codex" "$prompt"
+          else
+            create_agent_pane "codex"
+          fi
+          ;;
+        shell)
+          if (( $# > 2 )); then
+            create_shell_pane "${@:3}"
+          else
+            create_shell_pane
+          fi
+          ;;
+        monitor)
+          create_monitor_pane
+          ;;
+        *)
+          die "usage: ${APP_NAME} new [agent|claude|codex [prompt]|shell [command...]|monitor]"
+          ;;
+      esac
+      ;;
+    kill)
+      require_command zellij
+      pane_number="${2:-}"
+      [[ "$pane_number" =~ ^[0-9]+$ ]] || die "usage: ${APP_NAME} kill <pane-number>"
+      kill_pane_command "$pane_number"
+      ;;
+    pipe)
+      require_command zellij
+      (( $# >= 3 )) || die "usage: ${APP_NAME} pipe <source-pane> [>] <target|new ...> [-n lines]"
+      pipe_command "${@:2}"
+      ;;
+    review)
+      require_command zellij
+      (( $# >= 3 )) || die "usage: ${APP_NAME} review <pane-a> <pane-b> [pane-c ...] [question]"
+      review_command "${@:2}"
+      ;;
+    diff)
+      pane_number="${2:-}"
+      [[ "$pane_number" =~ ^[0-9]+$ ]] || die "usage: ${APP_NAME} diff <pane-number>"
+      diff_command "$pane_number"
+      ;;
+    pr)
+      pane_number="${2:-}"
+      [[ "$pane_number" =~ ^[0-9]+$ ]] || die "usage: ${APP_NAME} pr <pane-number> [--title ...] [--draft]"
+      pr_command "$pane_number" "${@:3}"
+      ;;
+    merge)
+      pane_number="${2:-}"
+      [[ "$pane_number" =~ ^[0-9]+$ ]] || die "usage: ${APP_NAME} merge <pane-number>"
+      merge_command "$pane_number"
+      ;;
+    cleanup)
+      cleanup_command
+      ;;
+    stop)
+      require_command zellij
+      stop_session
+      ;;
+    clean)
+      clean_project_state
+      ;;
+    settings)
+      settings_command "${2:-}" "${3:-}"
+      ;;
+    *)
+      require_command zellij
+      pane_count="$arg"
+      validate_pane_count "$pane_count"
+      start_session "$pane_count"
+      ;;
+  esac
+}
+
+main "$@"
